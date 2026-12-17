@@ -36,6 +36,9 @@ from api_client import (
 st.set_page_config(page_title="수주영업 관리", page_icon="🛣️", layout="wide")
 if (_backup := db.init_db()) is not None:
     st.toast(f"이전 형식의 DB를 백업하고 새로 만들었습니다: {_backup.name}", icon="ℹ️")
+if db.DB_FALLBACK_REASON:   # data 폴더에 쓸 수 없어 임시 경로(/tmp)로 전환된 경우
+    st.warning(f"기본 DB 폴더에 쓸 수 없어 임시 경로({db.DB_PATH})를 사용합니다. 앱이 재시작되면 수집·입력 내용이 "
+               "초기화될 수 있습니다.", icon=":material/warning:")
 
 # ──────────────────────────────────────────────────────────────
 # 상수

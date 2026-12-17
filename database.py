@@ -28,6 +28,8 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
+import threading
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -44,7 +46,28 @@ load_dotenv()
 log = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / get_setting("DB_PATH", "data/g2b_tracker.db")   # st.secrets → .env → 기본값
+DEFAULT_DB_PATH = BASE_DIR / "data" / "g2b_tracker.db"          # OS와 무관한 절대 경로 (Windows·Linux 공통)
+# 기본 경로에 쓸 수 없을 때(예: Cloud의 읽기 전용 폴더) 쓰는 임시 경로. Linux에서는 /tmp/g2b_tracker.db
+FALLBACK_DB_PATH = Path(tempfile.gettempdir()) / "g2b_tracker.db"
+
+
+def _configured_db_path() -> Path:
+    """DB 경로: st.secrets → .env의 DB_PATH, 없으면 기본 경로. 상대경로는 이 파일 폴더 기준.
+    Windows 경로(C:\\..., 역슬래시)를 Linux에서 받으면 쓸 수 없으므로 기본 경로를 사용."""
+    raw = get_setting("DB_PATH", "").strip().strip("'\"")
+    if not raw:
+        return DEFAULT_DB_PATH
+    if os.name != "nt" and (re.match(r"^[A-Za-z]:[\\/]", raw) or "\\" in raw):
+        log.warning("DB_PATH가 Windows 경로라 이 OS에서는 기본 경로를 사용합니다: %s", DEFAULT_DB_PATH)
+        return DEFAULT_DB_PATH
+    path = Path(raw)
+    return path if path.is_absolute() else BASE_DIR / path
+
+
+DB_PATH = _configured_db_path()
+DB_FALLBACK_REASON = ""          # 임시 경로로 바꿨을 때 그 이유 (화면 안내용)
+_INIT_LOCK = threading.Lock()
+_INITIALIZED: set[str] = set()   # 이 프로세스에서 이미 초기화한 DB (Streamlit 재실행마다 반복하지 않음)
 
 # 스키마 버전 (SQLite PRAGMA user_version).
 #   2: 발주청담당 단일 3줄 열 + 임의 담당자 정보 미기입 + 공고원문 링크 정비
@@ -196,19 +219,60 @@ CREATE TABLE IF NOT EXISTS snapshot_rows (
 # ──────────────────────────────────────────────────────────────
 def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
     path = Path(db_path or DB_PATH)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    path.parent.mkdir(parents=True, exist_ok=True)          # data 폴더가 없으면 자동 생성
+    # timeout: Streamlit은 여러 세션이 스레드로 동시에 접근하므로 잠금 대기 시간을 넉넉히
+    conn = sqlite3.connect(str(path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
+def _check_writable(path: Path) -> None:
+    """실제로 쓰기가 되는지 확인. SQLite는 connect 때가 아니라 첫 쓰기 때 파일을 만들므로
+    (그래서 오류가 executescript 줄에서 났음) 쓰기 트랜잭션을 직접 시작해 확인 → 실패 시 OSError·OperationalError."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=30)
+    try:
+        conn.execute("BEGIN IMMEDIATE")      # 쓰기 잠금 획득 = 파일·저널 생성 권한 확인
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _usable_db_path() -> Path:
+    """기본 DB 경로를 쓸 수 없으면 임시 경로(/tmp/g2b_tracker.db)로 바꿈."""
+    global DB_PATH, DB_FALLBACK_REASON
+    try:
+        _check_writable(DB_PATH)
+        return DB_PATH
+    except (OSError, sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+        if DB_PATH == FALLBACK_DB_PATH:
+            raise
+        reason = f"{DB_PATH} 에 쓸 수 없음 ({type(e).__name__}: {e})"
+        log.warning("DB 경로 전환: %s → %s", reason, FALLBACK_DB_PATH)
+        _check_writable(FALLBACK_DB_PATH)   # 임시 경로마저 안 되면 원래 오류 대신 이 오류를 그대로 알림
+        DB_PATH, DB_FALLBACK_REASON = FALLBACK_DB_PATH, reason
+        return DB_PATH
+
+
 def init_db(db_path: Path | str | None = None) -> Path | None:
     """테이블 생성. 이전 스키마 버전의 DB 파일은 data/backup/으로 옮기고 새로 만듦.
+    db_path를 주지 않으면 기본 경로 → (쓸 수 없으면) 임시 경로 순으로 사용. 프로세스당 경로별 1회만 실행.
 
     반환: 백업한 파일 경로 (초기화하지 않았으면 None)
     """
-    path = Path(db_path or DB_PATH)
+    with _INIT_LOCK:
+        path = Path(db_path) if db_path else _usable_db_path()
+        key = str(path.resolve())
+        if key in _INITIALIZED and path.exists():
+            return None
+        backup = _init_db(path)
+        _INITIALIZED.add(key)
+        return backup
+
+
+def _init_db(path: Path) -> Path | None:
     backup = None
     version = SCHEMA_VERSION
     if path.exists():
