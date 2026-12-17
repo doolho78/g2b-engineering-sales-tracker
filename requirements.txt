@@ -1,0 +1,22 @@
+# 수주영업 관리 웹앱 의존 패키지 (Streamlit Community Cloud 배포용)
+# 하한: 코드가 쓰는 기능이 들어간 버전 / 상한: 다음 메이저 버전 (호환성 깨짐 방지)
+# 2026-12 로컬 검증 버전: streamlit 1.68.0, pandas 3.1.2, numpy 2.5.5, plotly 7.2.0,
+#                          openpyxl 3.1.5, reportlab 5.1.3, requests 2.34.2, python-dotenv 1.2.4
+
+# 웹 UI (width="stretch", st.html, 열 고정 pinned, metric delta_arrow, download_button 콜러블 데이터 사용)
+streamlit>=1.68,<2
+
+# 데이터 처리 · 정규분포 곡선 계산 (정규분포 CDF/역함수는 표준 라이브러리 statistics.NormalDist 사용 → scipy 불필요)
+pandas>=2.2,<4
+numpy>=1.26,<3
+
+# 나라장터 Open API 호출 · 로컬 .env 읽기 (Cloud에서는 st.secrets 사용)
+requests>=2.32,<3
+python-dotenv>=1.0,<2
+
+# 보고서 출력
+openpyxl>=3.1,<4      # Excel(.xlsx)
+reportlab>=4.2,<6     # PDF (한글 TTF 폰트: Windows 맑은 고딕 / Cloud는 packages.txt의 fonts-nanum)
+
+# 대시보드 차트 (막대 cornerradius 사용)
+plotly>=5.20,<8
