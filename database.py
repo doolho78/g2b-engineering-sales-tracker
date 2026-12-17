@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -38,7 +39,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from api_client import (
-    DEFAULT_CONTACT, STAGE_AWARD, STAGE_BID, STAGE_CANCEL, STAGE_NOTICE, STAGE_OPENED, STAGE_ORDER, STAGE_PQ,
+    DEFAULT_CONTACT, PQ_PRESUMED_PRICE_MIN, STAGE_AWARD, STAGE_BID, STAGE_CANCEL, STAGE_NOTICE, STAGE_OPENED, STAGE_ORDER, STAGE_PQ,
     STAGE_PRESPEC, ProjectRecord, _fmt_dt, core_title, get_setting, is_mock_notice, stage_from_schedule, title_similarity,
 )
 
@@ -1002,6 +1003,92 @@ def missing_floor_notice_nos(limit: int = 300, db_path: Path | str | None = None
 def load_bid_results(db_path: Path | str | None = None) -> pd.DataFrame:
     with closing(get_connection(db_path)) as conn:
         return pd.read_sql_query("SELECT * FROM bid_results ORDER BY 개찰일시 DESC", conn)
+
+
+# ── 복수예가 사정률 분석 표본: 기술용역 전용 + PQ 대상 여부 ─────────────
+RATE_KIND = "기술용역"                  # 분석 대상 업무구분 (일반용역·미확인은 제외)
+RATE_VALID_RANGE = (90.0, 110.0)        # 사정률 이상치 제외 범위 (입력 오류 등)
+PQ_ESTIMATE_MIN = PQ_PRESUMED_PRICE_MIN  # 2.3억 원 (추정가격, 부가세 제외)
+VAT_FACTOR = 1.1
+PQ_ALL, PQ_TARGET, PQ_NON = "전체 기술용역", "PQ 대상", "PQ 비대상"
+PQ_FILTERS = [PQ_ALL, PQ_TARGET, PQ_NON]
+PQ_FILTER_LABELS = {
+    PQ_ALL: "① 전체 기술용역",
+    PQ_TARGET: "② PQ 대상 (추정가격 2.3억 원 이상)",
+    PQ_NON: "③ PQ 비대상 (2.3억 원 미만 일반입찰)",
+}
+
+
+def _estimate_price(presumed, base, budget) -> tuple[int | None, str]:
+    """PQ 판정용 추정가격(부가세 제외)과 산정 근거.
+    원공고 추정가격 → 기초금액 ÷ 1.1 → 배정예산 ÷ 1.1 순."""
+    def ok(v):
+        return v is not None and not (isinstance(v, float) and math.isnan(v)) and v > 0
+    if ok(presumed):
+        return int(presumed), "공고 추정가격"
+    if ok(base):
+        return round(base / VAT_FACTOR), "기초금액÷1.1"
+    if ok(budget):
+        return round(budget / VAT_FACTOR), "배정예산÷1.1"
+    return None, ""
+
+
+def load_rate_samples(pq: str = PQ_ALL, db_path: Path | str | None = None) -> pd.DataFrame:
+    """사정률 분석 표본: 기술용역 개찰결과 중 사정률이 정상 범위인 건.
+    열 추가: 추정가격(산정), 추정가격근거, PQ구분('PQ 대상' / 'PQ 비대상')."""
+    with closing(get_connection(db_path)) as conn:
+        df = pd.read_sql_query(
+            """SELECT b.*, m.추정가격 AS 공고추정가격, m.배정예산 AS 공고배정예산
+                 FROM bid_results b LEFT JOIN notice_meta m ON m.공고번호 = b.공고번호
+                WHERE COALESCE(b.업무구분, m.업무구분) = ?
+                  AND b.사정률 IS NOT NULL AND b.사정률 BETWEEN ? AND ?
+                ORDER BY b.개찰일시 DESC""",
+            conn, params=(RATE_KIND, *RATE_VALID_RANGE))
+    est = [_estimate_price(p, b, g) for p, b, g in zip(df["공고추정가격"], df["기초금액"], df["공고배정예산"])]
+    df["추정가격(산정)"] = pd.array([e[0] for e in est], dtype="Int64")
+    df["추정가격근거"] = [e[1] for e in est]
+    df["PQ구분"] = [("" if e[0] is None else PQ_TARGET if e[0] >= PQ_ESTIMATE_MIN else PQ_NON) for e in est]
+    if pq in (PQ_TARGET, PQ_NON):
+        df = df[df["PQ구분"] == pq]
+    return df.reset_index(drop=True)
+
+
+def rate_sample_exclusions(db_path: Path | str | None = None) -> dict:
+    """사정률이 있지만 분석에서 빠진 건수: 일반용역 등 다른 업무구분 / 업무구분 미확인."""
+    with closing(get_connection(db_path)) as conn:
+        row = conn.execute(
+            """SELECT SUM(k IS NOT NULL AND k <> ?), SUM(k IS NULL)
+                 FROM (SELECT COALESCE(b.업무구분, m.업무구분) AS k
+                         FROM bid_results b LEFT JOIN notice_meta m ON m.공고번호 = b.공고번호
+                        WHERE b.사정률 BETWEEN ? AND ?)""", (RATE_KIND, *RATE_VALID_RANGE)).fetchone()
+    return {"other_kind": int(row[0] or 0), "unknown_kind": int(row[1] or 0)}
+
+
+RATE_SUMMARY_REGIONS = [("경기", "경기도"), ("경북", "경상북도"), ("대구", "대구광역시"), ("부산국토청", "국토교통부 부산청")]
+RATE_SUMMARY_COLUMNS = ["광역 권역", "표본 수 n", "평균 사정률 μ(%)", "표준편차 σ(%p)",
+                        "PQ 대상 n", "PQ 대상 μ(%)", "PQ 비대상 n", "PQ 비대상 μ(%)", "개찰 기간"]
+
+
+def rate_summary(samples: pd.DataFrame) -> pd.DataFrame:
+    """4개 광역 권역별 기술용역 사정률 요약 (+ 4개 권역 합계 행). 표본이 없으면 빈칸(None)."""
+    def stats(d: pd.DataFrame) -> tuple:
+        r = d["사정률"].astype(float)
+        mu = round(float(r.mean()), 4) if len(r) else None
+        sd = round(float(r.std(ddof=1)), 4) if len(r) > 1 else None
+        return len(r), mu, sd
+
+    def row(name: str, d: pd.DataFrame) -> list:
+        n, mu, sd = stats(d)
+        tn, tmu, _ = stats(d[d["PQ구분"] == PQ_TARGET])
+        nn, nmu, _ = stats(d[d["PQ구분"] == PQ_NON])
+        dates = d["개찰일시"].dropna().astype(str).str[:10]
+        period = f"{dates.min()} ~ {dates.max()}" if len(dates) else ""
+        return [name, n, mu, sd, tn, tmu, nn, nmu, period]
+
+    regions = [r for r, _ in RATE_SUMMARY_REGIONS]
+    rows = [row(full, samples[samples["권역"] == r]) for r, full in RATE_SUMMARY_REGIONS]
+    rows.append(row("4개 권역 합계", samples[samples["권역"].isin(regions)]))
+    return pd.DataFrame(rows, columns=RATE_SUMMARY_COLUMNS)
 
 
 # ──────────────────────────────────────────────────────────────

@@ -44,6 +44,10 @@ def _setup_logging() -> Path:
     return path
 
 
+def _f(v) -> str:
+    return "-" if v is None or v != v else f"{v:.3f}"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="주간 정기 보고서 자동 생성")
     ap.add_argument("--no-collect", action="store_true", help="API 수집 없이 DB 현재 상태로 보고서만 생성")
@@ -82,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
     log.info("  PDF  : %s", Path(res["pdf"]).name)
     log.info("  진행 중 %d건 (이번 주 신규 %d건, 변경 %d건)%s", res["rows"], res["new_rows"], res["changed_rows"],
              " — 첫 보고서라 강조 없음" if res["first"] else "")
+    for r in res["rate_summary"].itertuples(index=False):      # 복수예가 사정률 요약 (기술용역)
+        log.info("  사정률 %-12s n=%-4d μ=%s σ=%s | PQ대상 n=%d μ=%s | PQ비대상 n=%d μ=%s", r[0], r[1],
+                 _f(r[2]), _f(r[3]), r[4], _f(r[5]), r[6], _f(r[7]))
     log.info("로그 파일: %s", log_path)
     return 0
 

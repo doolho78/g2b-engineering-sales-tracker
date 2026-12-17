@@ -7,6 +7,10 @@
                                  줄바꿈·행 높이, 가로 인쇄(fitToWidth=1)
   to_pdf(df, ...)    reportlab : 맑은 고딕, A3/A4 가로, 15열 비율 배분, 셀 자동 줄바꿈
 
+복수예가 사정률 요약 (주간 보고서)
+  rate_summary = database.rate_summary(...) DataFrame 을 넘기면
+  Excel은 '복수예가 사정률 요약' 별도 시트, PDF는 새 페이지에 요약 표를 추가.
+
 변동분 강조 (주간 보고서)
   changes = {project_id: {바뀐 열, ...}} 를 넘기면 해당 셀만 붉은색(#DC2626) 굵은 글씨,
   나머지는 검정 글씨. df에 'id' 열이 있어야 함. (database.diff_against_snapshot 결과)
@@ -32,9 +36,9 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+from reportlab.platypus import LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from database import REPORT_COLUMNS
+from database import RATE_SUMMARY_COLUMNS, REPORT_COLUMNS
 
 DEFAULT_TITLE = "도로설계 용역 수주영업 현황"
 AMOUNT_COL = "부가세포함금액"
@@ -71,6 +75,23 @@ CENTER_COLUMNS = {"발주단계", "발주시기", "본부", "책임자", "보조
 HEADER_FILL_HEX = "D9E1F2"
 CHANGED_HEX = "DC2626"        # 이번 주 신규·변경 셀 (붉은색 굵은 글씨)
 LINE_HEIGHT_PT = 15
+
+RATE_SHEET_TITLE = "복수예가 사정률 요약"
+RATE_INT_COLS = {"표본 수 n", "PQ 대상 n", "PQ 비대상 n"}
+RATE_WIDTHS = [20, 11, 15, 14, 11, 14, 12, 15, 25]     # Excel 열 너비 (RATE_SUMMARY_COLUMNS 순)
+RATE_NOTE = ("분석 대상: 기술용역 개찰결과(일반용역·업무구분 미확인 제외), 사정률 = 예정가격 ÷ 기초금액 × 100 "
+             "(90~110% 범위만). PQ 대상 = 추정가격(부가세 제외) 2.3억 원 이상, PQ 비대상 = 2.3억 원 미만 일반입찰. "
+             "추정가격은 원공고 값, 없으면 기초금액(또는 배정예산) ÷ 1.1 로 환산. 표본 1건 이하이면 σ는 빈칸.")
+
+
+def _rate_cell_text(col: str, v) -> str:
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return ""
+    if col in RATE_INT_COLS:
+        return f"{int(v):,}"
+    if isinstance(v, (int, float)):
+        return f"{v:.3f}"
+    return str(v)
 
 
 def default_filename(ext: str) -> str:
@@ -142,7 +163,8 @@ def _legend(changes: dict | None, legend: str) -> str:
 # ──────────────────────────────────────────────────────────────
 def to_excel(df: pd.DataFrame, title: str = DEFAULT_TITLE, query_info: str = "",
              amount_unit: str = "백만원", paper: str = "A3",
-             changes: dict[int, set[str]] | None = None, legend: str = "") -> bytes:
+             changes: dict[int, set[str]] | None = None, legend: str = "",
+             rate_summary: pd.DataFrame | None = None, rate_info: str = "") -> bytes:
     marks = _row_changes(df, changes)
     data = _prepare(df)
     ncol = len(REPORT_COLUMNS)
@@ -229,9 +251,68 @@ def to_excel(df: pd.DataFrame, title: str = DEFAULT_TITLE, query_info: str = "",
     ws.freeze_panes = ws.cell(row=header_row + 1, column=4)   # 헤더 + 발주단계·발주처·사업명 고정
     ws.auto_filter.ref = f"A{header_row}:{last_col}{max(header_row + len(data), header_row)}"
 
+    if rate_summary is not None:
+        _excel_rate_sheet(wb, rate_summary, rate_info, paper, base_font, border)
+
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def _excel_rate_sheet(wb: Workbook, summary: pd.DataFrame, info: str, paper: str, base_font: str,
+                      border: Border) -> None:
+    """'복수예가 사정률 요약' 시트: 4개 광역 권역별 n·μ·σ, PQ 대상/비대상 평균."""
+    ws = wb.create_sheet(RATE_SHEET_TITLE)
+    cols = RATE_SUMMARY_COLUMNS
+    last = get_column_letter(len(cols))
+    ws.merge_cells(f"A1:{last}1")
+    ws["A1"] = f"{RATE_SHEET_TITLE} (기술용역)"
+    ws["A1"].font = Font(name=base_font, size=14, bold=True)
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 26
+    ws.merge_cells(f"A2:{last}2")
+    ws["A2"] = "   |   ".join(x for x in [info, f"출력일시: {datetime.now():%Y-%m-%d %H:%M}"] if x)
+    ws["A2"].font = Font(name=base_font, size=10, color="404040")
+    ws["A2"].alignment = Alignment(horizontal="right", vertical="center")
+    header_row = 4
+    for ci, h in enumerate(cols, 1):
+        c = ws.cell(row=header_row, column=ci, value=h)
+        c.font = Font(name=base_font, size=10, bold=True)
+        c.fill = PatternFill("solid", fgColor=HEADER_FILL_HEX)
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border
+        ws.column_dimensions[get_column_letter(ci)].width = RATE_WIDTHS[ci - 1]
+    ws.row_dimensions[header_row].height = 30
+    last_idx = len(summary) - 1
+    for ri, rec in enumerate(summary.itertuples(index=False), header_row + 1):
+        total = ri - header_row - 1 == last_idx            # 마지막 행 = 4개 권역 합계
+        for ci, col in enumerate(cols, 1):
+            v = rec[ci - 1]
+            empty = v is None or (isinstance(v, float) and math.isnan(v))
+            c = ws.cell(row=ri, column=ci, value=None if empty else (int(v) if col in RATE_INT_COLS else v))
+            if col in RATE_INT_COLS:
+                c.number_format = "#,##0"
+            elif ci > 1 and col != "개찰 기간":
+                c.number_format = "0.000"
+            c.alignment = Alignment(horizontal="left" if ci == 1 else "center" if col == "개찰 기간" else "right",
+                                    vertical="center")
+            c.font = Font(name=base_font, size=10, bold=total)
+            c.border = border
+            if total:
+                c.fill = PatternFill("solid", fgColor="F2F2F2")
+        ws.row_dimensions[ri].height = 20
+    note_row = header_row + len(summary) + 2
+    ws.merge_cells(f"A{note_row}:{last}{note_row}")
+    ws[f"A{note_row}"] = "※ " + RATE_NOTE
+    ws[f"A{note_row}"].font = Font(name=base_font, size=9, color="404040")
+    ws[f"A{note_row}"].alignment = Alignment(wrap_text=True, vertical="top")
+    ws.row_dimensions[note_row].height = 48
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A3 if paper == "A3" else ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.print_options.horizontalCentered = True
 
 
 # ──────────────────────────────────────────────────────────────
@@ -262,7 +343,8 @@ def _para_text(text: str) -> str:
 
 def to_pdf(df: pd.DataFrame, title: str = DEFAULT_TITLE, query_info: str = "",
            amount_unit: str = "백만원", paper: str = "A3",
-           changes: dict[int, set[str]] | None = None, legend: str = "") -> bytes:
+           changes: dict[int, set[str]] | None = None, legend: str = "",
+           rate_summary: pd.DataFrame | None = None, rate_info: str = "") -> bytes:
     marks = _row_changes(df, changes)
     data = _prepare(df)
     font, font_bold = _register_korean_font()
@@ -330,5 +412,46 @@ def to_pdf(df: pd.DataFrame, title: str = DEFAULT_TITLE, query_info: str = "",
              Paragraph(escape(_subtitle(query_info, len(data))), sub_style), Spacer(1, 2 * mm)]
     if note := _legend(changes, legend):
         story += [Paragraph("■ " + escape(note), legend_style), Spacer(1, 2 * mm)]
-    doc.build(story + [table], onFirstPage=footer, onLaterPages=footer)
+    story.append(table)
+    if rate_summary is not None:
+        story += _pdf_rate_section(rate_summary, rate_info, avail, font, font_bold, font_size + 1)
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return buf.getvalue()
+
+
+def _pdf_rate_section(summary: pd.DataFrame, info: str, avail: float, font: str, font_bold: str,
+                      size: float) -> list:
+    """새 페이지: 복수예가 사정률 요약 표."""
+    cols = RATE_SUMMARY_COLUMNS
+    h2 = ParagraphStyle("rate_h2", fontName=font_bold, fontSize=14, leading=18)
+    sub = ParagraphStyle("rate_sub", fontName=font, fontSize=8, leading=10, alignment=TA_RIGHT,
+                         textColor=colors.HexColor("#404040"))
+    cell = ParagraphStyle("rate_cell", fontName=font, fontSize=size, leading=size * 1.3, wordWrap="CJK")
+    cell_r = ParagraphStyle("rate_r", parent=cell, alignment=TA_RIGHT)
+    cell_c = ParagraphStyle("rate_c", parent=cell, alignment=TA_CENTER)
+    head = ParagraphStyle("rate_head", parent=cell_c, fontName=font_bold)
+    bold = {k: ParagraphStyle(k.name + "_b", parent=k, fontName=font_bold) for k in (cell, cell_r, cell_c)}
+    note = ParagraphStyle("rate_note", fontName=font, fontSize=8, leading=11, textColor=colors.HexColor("#404040"),
+                          wordWrap="CJK")
+    rows = [[Paragraph(escape(c), head) for c in cols]]
+    last_idx = len(summary) - 1
+    for i, rec in enumerate(summary.itertuples(index=False)):
+        line = []
+        for ci, col in enumerate(cols):
+            st_ = cell if ci == 0 else cell_c if col == "개찰 기간" else cell_r
+            line.append(Paragraph(escape(_rate_cell_text(col, rec[ci])), bold[st_] if i == last_idx else st_))
+        rows.append(line)
+    weights = [16, 8, 11, 11, 8, 11, 8, 11, 18]
+    table = Table(rows, colWidths=[avail * w / sum(weights) for w in weights], repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#" + HEADER_FILL_HEX)),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F2F2F2")),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#808080")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    out = [PageBreak(), Paragraph(f"{RATE_SHEET_TITLE} (기술용역)", h2), Spacer(1, 2 * mm)]
+    if info:
+        out += [Paragraph(escape(info), sub), Spacer(1, 2 * mm)]
+    return out + [table, Spacer(1, 3 * mm), Paragraph("※ " + escape(RATE_NOTE), note)]

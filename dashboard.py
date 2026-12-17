@@ -5,6 +5,9 @@
      4개 광역 단위로 총 발주액과 건수를 막대그래프·도넛 차트로 비교합니다.
   ② 발주처별 복수예가(예정가격 사정률) 누적 분석 + 정규분포 기반 투찰률 시뮬레이터
      bid_results(개찰결과 누적)의 사정률 = 예정가격 / 기초금액 × 100
+     → 기술용역 개찰결과만 사용 (일반용역·업무구분 미확인 제외)
+     → 전체 / PQ 대상(추정가격 2.3억 원 이상) / PQ 비대상(2.3억 원 미만) 선택·비교
+        추정가격 = 원공고 추정가격, 없으면 기초금액(또는 배정예산) ÷ 1.1
      → 평균 μ, 표준편차 σ, 히스토그램 + 정규분포 PDF, 68·90·95% 구간
      → 낙찰하한율 f, 목표 확률 p 입력 시
         하한 통과 조건: 투찰금액 ≥ 예정가격 × f  ⇔  사정률 R ≤ 100·t / f   (t = 투찰금액 / 기초금액 × 100)
@@ -39,7 +42,7 @@ PDF_COLOR = "#0f4a96"
 BAND_COLORS = {95: "rgba(37,125,224,0.08)", 90: "rgba(37,125,224,0.14)", 68: "rgba(37,125,224,0.22)"}
 MARK_COLOR = "#DC2626"
 CONFIDENCE = [68, 90, 95]
-RATE_RANGE = (90.0, 110.0)          # 사정률 이상치 제외 범위 (입력 오류 등)
+RATE_RANGE = db.RATE_VALID_RANGE    # 사정률 이상치 제외 범위 (입력 오류 등)
 MIN_SAMPLES = 5
 CHART_CONFIG = {"displayModeBar": False}
 N = NormalDist()
@@ -239,8 +242,27 @@ def _pass_curve(mu: float, sigma: float, floor: float, mark_t: float) -> go.Figu
     return _layout(fig, 300)
 
 
+def _render_pq_compare(unit_sample: pd.DataFrame, selected: str) -> None:
+    """선택한 발주처·권역의 전체 / PQ 대상 / PQ 비대상 사정률 비교 (선택 중인 대상은 ◀ 표시)."""
+    rows = []
+    for k in db.PQ_FILTERS:
+        d = unit_sample if k == db.PQ_ALL else unit_sample[unit_sample["PQ구분"] == k]
+        r = d["사정률"].astype(float)
+        rows.append({"분석 대상": db.PQ_FILTER_LABELS[k] + (" ◀" if k == selected else ""), "표본 수 n": len(r),
+                     "평균 사정률 μ(%)": r.mean() if len(r) else None,
+                     "표준편차 σ(%p)": r.std(ddof=1) if len(r) > 1 else None,
+                     "최소(%)": r.min() if len(r) else None, "최대(%)": r.max() if len(r) else None})
+    with st.expander("PQ 대상·비대상 비교 (선택한 발주처·권역)", expanded=True):
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+            "평균 사정률 μ(%)": st.column_config.NumberColumn(format="%.3f"),
+            "표준편차 σ(%p)": st.column_config.NumberColumn(format="%.3f"),
+            "최소(%)": st.column_config.NumberColumn(format="%.3f"),
+            "최대(%)": st.column_config.NumberColumn(format="%.3f"),
+        })
+
+
 def render_rate_simulator(client_factory) -> None:
-    st.markdown("#### ② 발주처별 복수예가 사정률 분석 · 정규분포 투찰률 시뮬레이터")
+    st.markdown("#### ② 기술용역 복수예가 사정률 분석 · 정규분포 투찰률 시뮬레이터")
     render_bulk_collect(client_factory)
 
     br = db.load_bid_results()
@@ -248,24 +270,34 @@ def render_rate_simulator(client_factory) -> None:
         st.info("누적된 개찰결과가 없습니다. 사이드바 [데이터 최신화]를 하면 최근 7일 개찰결과가 함께 쌓이고, "
                 "위 '과거 개찰결과 일괄 수집'으로 분석용 과거 데이터를 한 번에 모을 수 있습니다.")
         return
-    rated = br[br["사정률"].notna()]
-    rated = rated[rated["사정률"].between(*RATE_RANGE)]
-    st.caption(f"누적 개찰결과 {len(br):,}건 (사정률 산출 {len(rated):,}건 · 발주처 {rated['발주처'].nunique()}곳) · "
-               f"개찰일 {str(br['개찰일시'].min())[:10]} ~ {str(br['개찰일시'].max())[:10]}")
+
+    # ── 분석 대상: 기술용역 전용 + PQ 대상 여부 ─────────────
+    tech = db.load_rate_samples(db.PQ_ALL)            # 기술용역 · 사정률 정상 범위
+    excl = db.rate_sample_exclusions()
+    counts = {db.PQ_ALL: len(tech), db.PQ_TARGET: int((tech["PQ구분"] == db.PQ_TARGET).sum()),
+              db.PQ_NON: int((tech["PQ구분"] == db.PQ_NON).sum())}
+    pq = st.radio("분석 대상 (기술용역)", db.PQ_FILTERS, horizontal=True, key="rs_pq",
+                  format_func=lambda k: f"{db.PQ_FILTER_LABELS[k]} · {counts[k]}건",
+                  help="PQ 대상 여부는 원공고 추정가격(부가세 제외)으로 판정하고, 추정가격이 없으면 "
+                       "기초금액 또는 배정예산을 1.1로 나눈 값이 2.3억 원 이상인지로 자동 분류합니다.")
+    rated = tech if pq == db.PQ_ALL else tech[tech["PQ구분"] == pq]
+    st.caption(
+        f"기술용역 개찰결과 {len(tech):,}건 (발주처 {tech['발주처'].nunique()}곳"
+        + (f" · 개찰일 {str(tech['개찰일시'].min())[:10]} ~ {str(tech['개찰일시'].max())[:10]}" if len(tech) else "")
+        + f") · 분석 제외: 일반용역 등 {excl['other_kind']:,}건, 업무구분 미확인 {excl['unknown_kind']:,}건"
+        + " (미확인 건은 공고 정보가 보충되면 자동 포함)")
     if rated.empty:
-        st.info("기초금액·예정가격이 모두 있는 개찰결과가 아직 없습니다.")
+        st.info(f"'{db.PQ_FILTER_LABELS[pq]}'에 해당하는 사정률 표본이 아직 없습니다. "
+                "과거 개찰결과를 더 수집하거나 다른 분석 대상을 선택하세요.")
         return
 
-    c1, c2, c3 = st.columns([1, 2.2, 1.2], vertical_alignment="bottom")
+    c1, c2 = st.columns([1, 2.2], vertical_alignment="bottom")
     by = c1.radio("분석 단위", ["발주처", "광역 권역"], horizontal=True, key="rs_by")
     options = _target_options(rated, by)
     target = c2.selectbox(f"{by} 선택 (괄호: 사정률 표본 수)", list(options), format_func=options.get, key=f"rs_target_{by}")
-    kinds = sorted(k for k in rated["업무구분"].dropna().unique() if k)
-    kind = c3.selectbox("업무구분", ["전체"] + kinds, key="rs_kind",
-                        help="입찰공고의 업무구분(기술용역·일반용역). 공고 정보를 아직 못 찾은 건은 '전체'에만 포함됩니다.")
-    sample = rated[rated["권역" if by == "광역 권역" else "발주처"] == target]
-    if kind != "전체":
-        sample = sample[sample["업무구분"] == kind]
+    unit_col = "권역" if by == "광역 권역" else "발주처"
+    sample = rated[rated[unit_col] == target]
+    _render_pq_compare(tech[tech[unit_col] == target], pq)
     rates = sample["사정률"].astype(float)
     if len(rates) < MIN_SAMPLES:
         st.warning(f"표본이 {len(rates)}건뿐이라 분포를 추정하기 어렵습니다 (최소 {MIN_SAMPLES}건). "
@@ -338,10 +370,11 @@ def render_rate_simulator(client_factory) -> None:
 
     with st.expander(f"표본 개찰결과 {len(sample)}건 보기"):
         st.dataframe(
-            sample[["개찰일시", "발주처", "사업명", "기초금액", "예정가격", "사정률", "낙찰하한율",
-                    "1순위투찰률", "참가업체수", "공고번호"]],
+            sample[["개찰일시", "발주처", "사업명", "PQ구분", "추정가격(산정)", "추정가격근거", "기초금액", "예정가격",
+                    "사정률", "낙찰하한율", "1순위투찰률", "참가업체수", "공고번호"]],
             hide_index=True, width="stretch",
             column_config={
+                "추정가격(산정)": st.column_config.NumberColumn("추정가격(원, VAT 제외)", format="localized"),
                 "기초금액": st.column_config.NumberColumn(format="localized"),
                 "예정가격": st.column_config.NumberColumn(format="localized"),
                 "사정률": st.column_config.NumberColumn("사정률(%)", format="%.4f"),
